@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 
 from sqlalchemy import (
@@ -21,7 +21,7 @@ class Base(DeclarativeBase):
 
 
 def utcnow() -> datetime:
-    return datetime.now().astimezone()
+    return datetime.now(timezone.utc)
 
 
 class User(Base):
@@ -83,6 +83,7 @@ class Payment(Base):
     debt_id: Mapped[int] = mapped_column(ForeignKey("debts.id"), index=True)
     payer_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     receiver_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    recorded_by_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     amount: Mapped[Decimal] = mapped_column(Numeric(18, 2))
     currency: Mapped[str] = mapped_column(String(3))
     status: Mapped[str] = mapped_column(String(16), default="PENDING", index=True)
@@ -99,6 +100,7 @@ class Notification(Base):
     recipient_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     debt_id: Mapped[int | None] = mapped_column(ForeignKey("debts.id"), index=True)
     text: Mapped[str] = mapped_column(Text)
+    keyboard_type: Mapped[str | None] = mapped_column(String(16))
     dedupe_key: Mapped[str] = mapped_column(String(128))
     status: Mapped[str] = mapped_column(String(16), default="PENDING", index=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -118,4 +120,3 @@ class AuditLog(Base):
     entity_id: Mapped[int] = mapped_column(Integer)
     details: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-
