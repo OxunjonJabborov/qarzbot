@@ -1,543 +1,843 @@
-from decimal import Decimal
+"""Telegram handlers: collect input, call services, show results.
+
+No financial rule lives here. Every action re-loads the member from the
+database and the service re-checks that this member may do it, so a forged or
+replayed button press cannot act on someone else's debt.
+"""
+
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
+import functools
+from typing import Any
 
 from aiogram import Bot, F, Router
-from aiogram.filters import Command, CommandStart
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, ReplyKeyboardRemove
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from qarzbot.models import Debt, Payment, User
+from qarzbot import keyboards as kb
+from qarzbot.middlewares import NOT_A_MEMBER_TEXT
+from qarzbot.models import Debt, DebtProposal, User
 from qarzbot.services import (
     DomainError,
+    awaiting_my_answer,
+    balance_summary,
+    cancel_debt,
+    clean_reason,
     consume_invitation,
+    contact_user,
     create_debt,
     create_payment,
+    debt_for_party,
+    decide_correction,
     decide_debt,
     decide_payment,
     decide_proposal,
-    enqueue_notification,
-    outstanding_balance,
-    propose_amount,
+    display_name,
+    forgive_debt,
+    format_money,
+    list_debts,
+    notify,
+    other_party_id,
     parse_amount,
+    parse_currency,
+    propose_amount,
+    propose_correction,
+    recent_contacts,
+    register_by_debt,
     register_invitation,
+    remember_contact,
+    rename_contact,
+    request_repayment,
+    require_member,
 )
+from qarzbot.views import balance_text, debt_card, debt_line
 
 router = Router()
-MAIN_MENU = InlineKeyboardMarkup(
-    inline_keyboard=[
-        [InlineKeyboardButton(text="Add debt", callback_data="menu:add")],
-        [
-            InlineKeyboardButton(text="Money owed to me", callback_data="menu:owed"),
-            InlineKeyboardButton(text="Money I owe", callback_data="menu:owe"),
-        ],
-        [InlineKeyboardButton(text="My debts", callback_data="menu:debts")],
-        [
-            InlineKeyboardButton(text="Request repayment", callback_data="menu:remind"),
-            InlineKeyboardButton(text="Payment history", callback_data="menu:history"),
-        ],
-        [
-            InlineKeyboardButton(text="Notifications settings", callback_data="menu:notifications"),
-            InlineKeyboardButton(text="Account settings", callback_data="menu:account"),
-        ],
-    ]
-)
+router.message.filter(F.chat.type == "private")
+
+SessionFactory = async_sessionmaker[AsyncSession]
+START_PARAMETER = "debt"  # t.me/<bot>?start=debt — joining through a debt; no secret needed
 
 
-class DebtForm(StatesGroup):
+class NewDebt(StatesGroup):
     direction = State()
-    other_user = State()
+    person = State()
+    alias = State()
     amount = State()
     currency = State()
     description = State()
-    proposal_amount = State()
+    confirm = State()
 
 
-class ReminderForm(StatesGroup):
-    debt_id = State()
+class Input(StatesGroup):
+    """Free-text answers for an action on one record: {"kind": ..., "id": ...}."""
+
+    reason = State()
+    amount = State()
 
 
-async def registered_user(session_factory: async_sessionmaker[AsyncSession], telegram_id: int) -> User | None:
-    async with session_factory() as session:
-        return await session.scalar(
-            select(User).where(User.telegram_id == telegram_id, User.is_active.is_(True))
-        )
+# --------------------------------------------------------------------------- helpers
 
 
-async def require_private(message: Message) -> bool:
-    if message.chat.type != "private":
-        await message.answer("Please use the bot in a private chat.")
-        return False
-    return True
+async def load_member(session: AsyncSession, telegram_id: int) -> User:
+    return require_member(await session.scalar(select(User).where(User.telegram_id == telegram_id)))
 
 
-async def send_debt_notification(
-    session: AsyncSession,
-    debt: Debt,
-    recipient_id: int,
-    text: str,
-    suffix: str,
-    keyboard_type: str | None = None,
-) -> None:
-    await enqueue_notification(
-        session, recipient_id, text, f"debt:{debt.id}:{suffix}", debt.id, keyboard_type
-    )
+def callback_entity_id(callback: CallbackQuery) -> int:
+    """Parse the trailing numeric ID of callback data; never trust its format."""
+    raw_id = (callback.data or "").rsplit(":", 1)[-1]
+    if not raw_id.isdecimal() or len(raw_id) > 18:
+        raise DomainError("Noto'g'ri so'rov.")
+    return int(raw_id)
+
+
+def callback_errors(handler: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+    """Show business-rule errors as an alert instead of failing silently."""
+
+    @functools.wraps(handler)
+    async def wrapper(callback: CallbackQuery, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return await handler(callback, *args, **kwargs)
+        except DomainError as error:
+            await callback.answer(str(error), show_alert=True)
+
+    return wrapper
+
+
+async def show(callback: CallbackQuery, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
+    """Replace the message the button was on; send a new one if that is not possible."""
+    await callback.answer()
+    if callback.message is not None:
+        try:
+            await callback.message.edit_text(text, reply_markup=markup)
+            return
+        except TelegramBadRequest:
+            pass
+        await callback.message.answer(text, reply_markup=markup)
+
+
+async def name_for(session: AsyncSession, recipient_id: int, user_id: int) -> str:
+    """How `recipient` knows `user` (their own alias, else the Telegram name)."""
+    recipient = await session.get(User, recipient_id)
+    return await display_name(session, recipient, user_id) if recipient else "A'zo"
+
+
+async def card_for(session: AsyncSession, actor: User, debt_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    return await debt_card(session, actor, await debt_for_party(session, actor, debt_id))
+
+
+# --------------------------------------------------------------------------- start / menu
 
 
 @router.message(CommandStart())
-async def start(message: Message, state: FSMContext, session_factory: async_sessionmaker[AsyncSession]) -> None:
-    if not await require_private(message):
-        return
+async def start(message: Message, command: CommandObject, state: FSMContext, session_factory: SessionFactory) -> None:
     await state.clear()
-    token = (message.text or "").partition(" ")[2].strip()
+    token = (command.args or "").strip()
+    tg_user = message.from_user
     async with session_factory() as session, session.begin():
-        user = await session.scalar(select(User).where(User.telegram_id == message.from_user.id))
-        if user is not None and user.is_active:
-            await message.answer("Welcome back. Use the menu to manage your debts.", reply_markup=MAIN_MENU)
-            return
-        if not token:
-            await message.answer("This is a private bot. Ask the owner for an invitation link.")
-            return
-        try:
-            user = await consume_invitation(
-                session, message.from_user.id, message.from_user.first_name, token
-            )
-        except DomainError as error:
-            await message.answer(str(error))
-            return
-    await message.answer("Your invitation is accepted. Welcome!", reply_markup=MAIN_MENU)
-
-
-@router.message(Command("invite"))
-async def invite(
-    message: Message,
-    session_factory: async_sessionmaker[AsyncSession],
-    bot: Bot,
-    owner_telegram_id: int,
-) -> None:
-    if not await require_private(message):
-        return
-    async with session_factory() as session, session.begin():
-        actor = await session.scalar(select(User).where(User.telegram_id == message.from_user.id))
-        if actor is None or not actor.is_active:
-            await message.answer("You are not registered.")
-            return
-        bot_info = await bot.get_me()
-        if actor.telegram_id != owner_telegram_id:
-            await message.answer("Only the bot owner can create invitations.")
-            return
-        token = await register_invitation(session, actor)
-    await message.answer(f"Invitation link (valid for 48 hours):\nhttps://t.me/{bot_info.username}?start={token}")
+        user = await session.scalar(select(User).where(User.telegram_id == tg_user.id))
+        joined = False
+        if user is None or not user.is_member:
+            try:
+                if token and token != START_PARAMETER:
+                    user = await consume_invitation(session, tg_user.id, tg_user.first_name, token)
+                else:
+                    user = await register_by_debt(session, tg_user.id, tg_user.first_name)
+            except DomainError as error:
+                await message.answer(str(error))
+                return
+            if user is None:
+                await message.answer(NOT_A_MEMBER_TEXT)
+                return
+            joined = True
+        waiting = await awaiting_my_answer(session, user)
+        cards = [await debt_card(session, user, debt) for debt in waiting[:5]]
+    greeting = "Xush kelibsiz! 👋" if joined else "Qaytganingiz bilan! 👋"
+    if cards:
+        greeting += f"\nSizning javobingizni {len(waiting)} ta so'rov kutmoqda 👇"
+    await message.answer(greeting, reply_markup=kb.MAIN_MENU)
+    for text, markup in cards:
+        await message.answer(text, reply_markup=markup)
 
 
 @router.message(Command("menu"))
-async def menu(message: Message) -> None:
-    if await require_private(message):
-        await message.answer("Choose an action:", reply_markup=MAIN_MENU)
+async def menu_command(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer("🏠 Asosiy menyu", reply_markup=kb.MAIN_MENU)
 
 
-@router.callback_query(F.data == "menu:add")
-async def add_debt_start(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.set_state(DebtForm.direction)
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[[
-            InlineKeyboardButton(text="I lent money", callback_data="debt:lend"),
-            InlineKeyboardButton(text="I borrowed money", callback_data="debt:borrow"),
-        ]]
-    )
-    await callback.message.answer("Which side of the debt are you recording?", reply_markup=keyboard)
-    await callback.answer()
+@router.callback_query(F.data == "m:home")
+async def menu_home(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await show(callback, "🏠 Asosiy menyu", kb.MAIN_MENU)
 
 
-@router.callback_query(F.data.in_({"debt:lend", "debt:borrow"}), DebtForm.direction)
-async def add_debt_direction(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.update_data(actor_is_creditor=callback.data == "debt:lend")
-    await state.set_state(DebtForm.other_user)
-    await callback.message.answer("Enter the other registered user's Telegram numeric ID.")
-    await callback.answer()
-
-
-@router.message(DebtForm.other_user)
-async def add_debt_other(message: Message, state: FSMContext) -> None:
-    if not (message.text or "").isdecimal():
-        await message.answer("Enter a numeric Telegram user ID.")
+@router.message(Command("invite"))
+async def invite(message: Message, session_factory: SessionFactory, bot: Bot, owner_telegram_id: int) -> None:
+    if message.from_user.id != owner_telegram_id:
+        await message.answer("Taklif havolasini faqat bot egasi yarata oladi.")
         return
-    await state.update_data(other_telegram_id=int(message.text))
-    await state.set_state(DebtForm.amount)
-    await message.answer("Enter the debt amount (up to two decimal places).")
+    async with session_factory() as session, session.begin():
+        token = await register_invitation(session, await load_member(session, message.from_user.id))
+    me = await bot.me()
+    await message.answer(
+        "Bir martalik taklif havolasi (48 soat amal qiladi):\n"
+        f"https://t.me/{me.username}?start={token}"
+    )
 
 
-@router.message(DebtForm.amount)
-async def add_debt_amount(message: Message, state: FSMContext) -> None:
+@router.message(Command("help"))
+async def help_command(message: Message) -> None:
+    await message.answer(
+        "Qarz faqat ikkala tomon tasdiqlagandan keyin kuchga kiradi.\n\n"
+        "➕ Qarz qo'shish — odamni Telegram kontaktlaringizdan tanlaysiz, summa va izoh yozasiz.\n"
+        "Ikkinchi tomon tasdiqlaydi, rad etadi (sababi bilan) yoki boshqa summa taklif qiladi.\n"
+        "To'lovni istalgan tomon yozadi, ikkinchisi tasdiqlaydi.\n\n"
+        "/menu — menyu",
+        reply_markup=kb.MAIN_MENU,
+    )
+
+
+# --------------------------------------------------------------------------- new debt
+
+
+@router.callback_query(F.data == "m:add")
+async def new_debt_start(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await state.set_state(NewDebt.direction)
+    await show(callback, "Qaysi tomondasiz?", kb.DIRECTION)
+
+
+@router.callback_query(F.data == "n:abort")
+@router.message(F.text == kb.CANCEL_TEXT)
+async def new_debt_abort(event: CallbackQuery | Message, state: FSMContext) -> None:
+    await state.clear()
+    message = event.message if isinstance(event, CallbackQuery) else event
+    if isinstance(event, CallbackQuery):
+        await event.answer()
+    await message.answer("Bekor qilindi.", reply_markup=ReplyKeyboardRemove())
+    await message.answer("🏠 Asosiy menyu", reply_markup=kb.MAIN_MENU)
+
+
+@router.callback_query(NewDebt.direction, F.data.in_({"n:dir:lend", "n:dir:borrow"}))
+async def new_debt_direction(callback: CallbackQuery, state: FSMContext, session_factory: SessionFactory) -> None:
+    lend = callback.data == "n:dir:lend"
+    await state.update_data(lend=lend)
+    await state.set_state(NewDebt.person)
+    async with session_factory() as session:
+        actor = await load_member(session, callback.from_user.id)
+        contacts = [(c.user_id, c.alias) for c in await recent_contacts(session, actor)]
+    await callback.answer()
+    who = "Kimga qarz berdingiz?" if lend else "Kimdan qarz oldingiz?"
+    await callback.message.answer(
+        f"{who}\nPastdagi «👤 Kontaktlardan tanlash» tugmasini bosing. "
+        "Botga faqat shu odamning Telegram ID'si va ismi keladi, telefon raqami emas.",
+        reply_markup=kb.pick_person(),
+    )
+    if contacts:
+        await callback.message.answer("Yoki avval tanlaganlaringizdan:", reply_markup=kb.recent_contacts(contacts))
+
+
+@router.message(NewDebt.person, F.users_shared)
+async def new_debt_person_shared(message: Message, state: FSMContext, session_factory: SessionFactory) -> None:
+    shared = message.users_shared.users[0]
+    first_name = " ".join(filter(None, [shared.first_name, shared.last_name])) or None
     try:
-        amount = Decimal((message.text or "").strip())
-        if not amount.is_finite() or amount <= 0 or amount.as_tuple().exponent < -2:
-            raise ValueError
-    except Exception:
-        await message.answer("Enter a positive amount with no more than two decimal places.")
+        async with session_factory() as session, session.begin():
+            actor = await load_member(session, message.from_user.id)
+            person = await remember_contact(session, actor, shared.user_id, first_name)
+            alias = await display_name(session, actor, person.id)
+    except DomainError as error:
+        await message.answer(str(error))
+        return
+    await state.update_data(other_user_id=person.id, other_name=alias)
+    await state.set_state(NewDebt.alias)
+    await message.answer(f"Tanlandi: {alias}", reply_markup=ReplyKeyboardRemove())
+    await message.answer(
+        "Bu odamni qanday nom bilan saqlaymiz? Bu nom faqat sizga ko'rinadi.\nYangi nom yozing yoki tugmani bosing:",
+        reply_markup=kb.keep_alias(alias),
+    )
+
+
+@router.callback_query(NewDebt.person, F.data.startswith("n:pick:"))
+@callback_errors
+async def new_debt_person_recent(callback: CallbackQuery, state: FSMContext, session_factory: SessionFactory) -> None:
+    async with session_factory() as session:
+        actor = await load_member(session, callback.from_user.id)
+        person = await contact_user(session, actor, callback_entity_id(callback))
+        alias = await display_name(session, actor, person.id)
+    await state.update_data(other_user_id=person.id, other_name=alias)
+    await callback.answer()
+    await callback.message.answer(f"Tanlandi: {alias}", reply_markup=ReplyKeyboardRemove())
+    await ask_amount(callback.message, state)
+
+
+@router.message(NewDebt.person)
+async def new_debt_person_typed(message: Message) -> None:
+    await message.answer("Iltimos, pastdagi «👤 Kontaktlardan tanlash» tugmasi orqali tanlang.", reply_markup=kb.pick_person())
+
+
+@router.message(NewDebt.alias, F.text)
+async def new_debt_alias_typed(message: Message, state: FSMContext, session_factory: SessionFactory) -> None:
+    data = await state.get_data()
+    try:
+        async with session_factory() as session, session.begin():
+            actor = await load_member(session, message.from_user.id)
+            await rename_contact(session, actor, data["other_user_id"], message.text)
+            alias = await display_name(session, actor, data["other_user_id"])
+    except DomainError as error:
+        await message.answer(str(error))
+        return
+    await state.update_data(other_name=alias)
+    await ask_amount(message, state)
+
+
+@router.callback_query(NewDebt.alias, F.data == "n:alias:keep")
+async def new_debt_alias_keep(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    await ask_amount(callback.message, state)
+
+
+async def ask_amount(message: Message, state: FSMContext) -> None:
+    await state.set_state(NewDebt.amount)
+    await message.answer("Summani yozing. Masalan: 100000 yoki 100 000")
+
+
+@router.message(NewDebt.amount, F.text)
+async def new_debt_amount(message: Message, state: FSMContext) -> None:
+    try:
+        amount = parse_amount(message.text)
+    except DomainError as error:
+        await message.answer(str(error))
         return
     await state.update_data(amount=str(amount))
-    await state.set_state(DebtForm.currency)
-    await message.answer("Enter the three-letter currency code, for example UZS.")
+    await state.set_state(NewDebt.currency)
+    await message.answer("Valyutani tanlang yoki 3 harfli kodini yozing:", reply_markup=kb.currencies())
 
 
-@router.message(DebtForm.currency)
-async def add_debt_currency(message: Message, state: FSMContext) -> None:
-    currency = (message.text or "").strip().upper()
-    if len(currency) != 3 or not currency.isalpha():
-        await message.answer("Enter a three-letter currency code.")
+async def set_currency(message: Message, state: FSMContext, raw: str) -> None:
+    try:
+        currency = parse_currency(raw)
+    except DomainError as error:
+        await message.answer(str(error))
         return
     await state.update_data(currency=currency)
-    await state.set_state(DebtForm.description)
-    await message.answer("Enter a short reason or description (or send - to skip).")
-
-
-@router.message(DebtForm.description)
-async def add_debt_description(
-    message: Message, state: FSMContext, session_factory: async_sessionmaker[AsyncSession], bot
-) -> None:
-    data = await state.get_data()
-    description = "" if (message.text or "").strip() == "-" else (message.text or "").strip()
-    if len(description) > 500:
-        await message.answer("Description must be at most 500 characters.")
-        return
-    try:
-        async with session_factory() as session, session.begin():
-            actor = await session.scalar(
-                select(User).where(User.telegram_id == message.from_user.id, User.is_active.is_(True))
-            )
-            if actor is None:
-                await message.answer("You are not registered.")
-                await state.clear()
-                return
-            debt = await create_debt(
-                session,
-                actor,
-                data["other_telegram_id"],
-                Decimal(data["amount"]),
-                data["currency"],
-                description,
-                data["actor_is_creditor"],
-            )
-            recipient_id = debt.debtor_id if debt.created_by_id == debt.creditor_id else debt.creditor_id
-            await send_debt_notification(
-                session,
-                debt,
-                recipient_id,
-                f"Debt request #{debt.id}: {actor.first_name} recorded "
-                f"{debt.amount} {debt.currency}. Review it in your bot.",
-                "request",
-                "debt",
-            )
-    except DomainError as error:
-        await message.answer(str(error))
-        await state.clear()
-        return
-    await state.clear()
-    await message.answer(f"Debt request #{debt.id} was sent for confirmation.", reply_markup=MAIN_MENU)
-
-
-@router.callback_query(F.data.startswith("debt:confirm:"))
-async def confirm_debt(callback: CallbackQuery, session_factory: async_sessionmaker[AsyncSession]) -> None:
-    debt_id = int(callback.data.rsplit(":", 1)[1])
-    await decide_and_notify(callback, session_factory, debt_id, "confirm")
-
-
-@router.callback_query(F.data.startswith("debt:reject:"))
-async def reject_debt(callback: CallbackQuery, session_factory: async_sessionmaker[AsyncSession]) -> None:
-    debt_id = int(callback.data.rsplit(":", 1)[1])
-    await decide_and_notify(callback, session_factory, debt_id, "reject")
-
-
-async def decide_and_notify(callback: CallbackQuery, session_factory, debt_id: int, action: str) -> None:
-    try:
-        async with session_factory() as session, session.begin():
-            actor = await session.scalar(select(User).where(User.telegram_id == callback.from_user.id))
-            if actor is None:
-                raise DomainError("You are not registered.")
-            debt = await decide_debt(session, actor, debt_id, action)
-            await send_debt_notification(
-                session,
-                debt,
-                debt.created_by_id,
-                f"Debt request #{debt.id} was {debt.status.lower()} by the other party.",
-                f"decision:{debt.status.lower()}",
-            )
-        await callback.message.answer(f"Debt request #{debt_id} {action}ed.")
-    except DomainError as error:
-        await callback.answer(str(error), show_alert=True)
-        return
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("debt:propose:"))
-async def propose_debt_amount(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.update_data(proposal_debt_id=int(callback.data.rsplit(":", 1)[1]))
-    await state.set_state(DebtForm.proposal_amount)
-    await callback.message.answer("Enter your proposed amount.")
-    await callback.answer()
-
-
-@router.message(DebtForm.proposal_amount)
-async def submit_proposal(
-    message: Message, state: FSMContext, session_factory: async_sessionmaker[AsyncSession]
-) -> None:
-    data = await state.get_data()
-    try:
-        amount = parse_amount((message.text or "").strip())
-        async with session_factory() as session, session.begin():
-            actor = await session.scalar(select(User).where(User.telegram_id == message.from_user.id))
-            if actor is None:
-                raise DomainError("You are not registered.")
-            debt = await propose_amount(session, actor, data["proposal_debt_id"], amount)
-            requester = await session.get(User, debt.created_by_id)
-            await send_debt_notification(
-                session,
-                debt,
-                debt.created_by_id,
-                f"A counterproposal of {debt.proposed_amount} {debt.currency} was made for debt #{debt.id}.",
-                "counterproposal",
-                "proposal",
-            )
-    except DomainError as error:
-        await message.answer(str(error))
-        await state.clear()
-        return
-    await state.clear()
-    await message.answer(f"Counterproposal sent to {requester.first_name if requester else 'the requester'}.")
-
-
-@router.callback_query(F.data.startswith("proposal:accept:"))
-async def accept_proposal(callback: CallbackQuery, session_factory: async_sessionmaker[AsyncSession]) -> None:
-    await decide_proposal_callback(callback, session_factory, True)
-
-
-@router.callback_query(F.data.startswith("proposal:reject:"))
-async def reject_proposal(callback: CallbackQuery, session_factory: async_sessionmaker[AsyncSession]) -> None:
-    await decide_proposal_callback(callback, session_factory, False)
-
-
-async def decide_proposal_callback(callback: CallbackQuery, session_factory, accept: bool) -> None:
-    debt_id = int(callback.data.rsplit(":", 1)[1])
-    try:
-        async with session_factory() as session, session.begin():
-            actor = await session.scalar(select(User).where(User.telegram_id == callback.from_user.id))
-            if actor is None:
-                raise DomainError("You are not registered.")
-            debt = await decide_proposal(session, actor, debt_id, accept)
-            await send_debt_notification(
-                session, debt,                 debt.debtor_id if debt.created_by_id == debt.creditor_id else debt.creditor_id,
-                f"Counterproposal for debt #{debt.id} was {'accepted' if accept else 'rejected'}.",
-                f"proposal:{'accepted' if accept else 'rejected'}",
-            )
-    except DomainError as error:
-        await callback.answer(str(error), show_alert=True)
-        return
-    await callback.message.answer("Counterproposal decision recorded.")
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("payment:confirm:"))
-async def confirm_payment(callback: CallbackQuery, session_factory: async_sessionmaker[AsyncSession]) -> None:
-    await decide_payment_callback(callback, session_factory, True)
-
-
-@router.callback_query(F.data.startswith("payment:reject:"))
-async def reject_payment(callback: CallbackQuery, session_factory: async_sessionmaker[AsyncSession]) -> None:
-    await decide_payment_callback(callback, session_factory, False)
-
-
-async def decide_payment_callback(callback: CallbackQuery, session_factory, confirm: bool) -> None:
-    payment_id = int(callback.data.rsplit(":", 1)[1])
-    try:
-        async with session_factory() as session, session.begin():
-            actor = await session.scalar(select(User).where(User.telegram_id == callback.from_user.id))
-            if actor is None:
-                raise DomainError("You are not registered.")
-            payment = await decide_payment(session, actor, payment_id, confirm)
-            await enqueue_notification(
-                session,
-                payment.payer_id if actor.id == payment.receiver_id else payment.receiver_id,
-                f"Payment #{payment.id} was {'confirmed' if confirm else 'rejected'}.",
-                f"payment:{payment.id}:{payment.status.lower()}",
-                payment.debt_id,
-            )
-    except DomainError as error:
-        await callback.answer(str(error), show_alert=True)
-        return
-    await callback.message.answer(f"Payment #{payment_id} decision recorded.")
-    await callback.answer()
-
-
-@router.callback_query(F.data == "menu:debts")
-@router.callback_query(F.data == "menu:owed")
-@router.callback_query(F.data == "menu:owe")
-async def list_debts(callback: CallbackQuery, session_factory: async_sessionmaker[AsyncSession]) -> None:
-    async with session_factory() as session:
-        actor = await session.scalar(select(User).where(User.telegram_id == callback.from_user.id))
-        if actor is None:
-            await callback.answer("You are not registered.", show_alert=True)
-            return
-        query = select(Debt).where(
-            Debt.status.in_(("PENDING", "ACTIVE", "DISPUTED", "REJECTED", "COMPLETED")),
-            (Debt.creditor_id == actor.id) | (Debt.debtor_id == actor.id),
-        ).order_by(Debt.created_at.desc()).limit(20)
-        if callback.data == "menu:owed":
-            query = query.where(Debt.creditor_id == actor.id, Debt.status == "ACTIVE")
-        elif callback.data == "menu:owe":
-            query = query.where(Debt.debtor_id == actor.id, Debt.status == "ACTIVE")
-        debts = list(await session.scalars(query))
-        lines = []
-        for debt in debts:
-            other_id = debt.debtor_id if actor.id == debt.creditor_id else debt.creditor_id
-            other = await session.get(User, other_id)
-            balance = await outstanding_balance(session, debt) if debt.status in ("ACTIVE", "COMPLETED") else debt.amount
-            lines.append(f"#{debt.id} {balance} {debt.currency} — {other.first_name if other else 'member'} [{debt.status}]")
-        await callback.message.answer("\n".join(lines) if lines else "No debts to show.", reply_markup=MAIN_MENU)
-    await callback.answer()
-
-
-@router.callback_query(F.data == "menu:remind")
-async def manual_reminder_start(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.set_state(ReminderForm.debt_id)
-    await callback.message.answer("Enter the ID of an active debt where you are the creditor.")
-    await callback.answer()
-
-
-@router.message(ReminderForm.debt_id)
-async def send_manual_reminder(message: Message, state: FSMContext, session_factory) -> None:
-    if not (message.text or "").isdecimal():
-        await message.answer("Enter a debt ID.")
-        return
-    try:
-        async with session_factory() as session, session.begin():
-            actor = await session.scalar(select(User).where(User.telegram_id == message.from_user.id))
-            debt = await session.get(Debt, int(message.text))
-            if actor is None or debt is None or debt.creditor_id != actor.id or debt.status != "ACTIVE":
-                raise DomainError("You can remind only a debtor on your active debt.")
-            debtor = await session.get(User, debt.debtor_id)
-            balance = await outstanding_balance(session, debt)
-            await enqueue_notification(
-                session,
-                debtor.id,
-                f"Hello! {actor.first_name} is requesting repayment of your outstanding debt of "
-                f"{balance} {debt.currency}.",
-                f"manual-reminder:{debt.id}:{message.message_id}",
-                debt.id,
-            )
-    except DomainError as error:
-        await message.answer(str(error))
-        return
-    await state.clear()
-    await message.answer("Your repayment reminder has been queued.")
-
-
-@router.callback_query(F.data == "menu:history")
-async def payment_history(callback: CallbackQuery, session_factory) -> None:
-    async with session_factory() as session:
-        actor = await session.scalar(select(User).where(User.telegram_id == callback.from_user.id))
-        if actor is None:
-            await callback.answer("You are not registered.", show_alert=True)
-            return
-        payments = list(
-            await session.scalars(
-                select(Payment)
-                .where((Payment.payer_id == actor.id) | (Payment.receiver_id == actor.id))
-                .order_by(Payment.created_at.desc())
-                .limit(20)
-            )
-        )
-        text = "\n".join(
-            f"Payment #{p.id} for debt #{p.debt_id}: {p.amount} {p.currency} [{p.status}]"
-            for p in payments
-        )
-        await callback.message.answer(text or "No payment history.", reply_markup=MAIN_MENU)
-    await callback.answer()
-
-
-@router.callback_query(F.data == "menu:notifications")
-async def notification_settings(callback: CallbackQuery) -> None:
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[[
-            InlineKeyboardButton(text="Enable", callback_data="notifications:on"),
-            InlineKeyboardButton(text="Disable", callback_data="notifications:off"),
-        ]]
+    await state.set_state(NewDebt.description)
+    await message.answer(
+        "Izoh yozing (ixtiyoriy). Masalan: «telefon uchun», «to'yga».", reply_markup=kb.SKIP_DESCRIPTION
     )
-    await callback.message.answer("Choose automatic reminder setting:", reply_markup=keyboard)
+
+
+@router.callback_query(NewDebt.currency, F.data.startswith("n:cur:"))
+async def new_debt_currency_button(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
+    await set_currency(callback.message, state, callback.data.rsplit(":", 1)[-1])
 
 
-@router.callback_query(F.data.startswith("notifications:"))
-async def set_notifications(callback: CallbackQuery, session_factory) -> None:
-    enabled = callback.data.endswith(":on")
+@router.message(NewDebt.currency, F.text)
+async def new_debt_currency_typed(message: Message, state: FSMContext) -> None:
+    await set_currency(message, state, message.text)
+
+
+async def ask_confirmation(message: Message, state: FSMContext, description: str) -> None:
+    await state.update_data(description=description)
+    await state.set_state(NewDebt.confirm)
+    data = await state.get_data()
+    amount = format_money(parse_amount(data["amount"]), data["currency"])
+    lender, borrower = ("Siz", data["other_name"]) if data["lend"] else (data["other_name"], "Siz")
+    lines = [
+        "Tekshiring:",
+        f"📤 Qarz bergan: {lender}",
+        f"📥 Qarz olgan: {borrower}",
+        f"💰 Summa: {amount}",
+    ]
+    if description:
+        lines.append(f"📝 Izoh: {description}")
+    lines.append("\nIkkinchi tomon tasdiqlamaguncha qarz kuchga kirmaydi.")
+    await message.answer("\n".join(lines), reply_markup=kb.CONFIRM_NEW_DEBT)
+
+
+@router.message(NewDebt.description, F.text)
+async def new_debt_description(message: Message, state: FSMContext) -> None:
+    description = message.text.strip()
+    if len(description) > 500:
+        await message.answer("Izoh 500 belgidan oshmasin.")
+        return
+    await ask_confirmation(message, state, description)
+
+
+@router.callback_query(NewDebt.description, F.data == "n:desc:skip")
+async def new_debt_description_skip(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    await ask_confirmation(callback.message, state, "")
+
+
+@router.callback_query(NewDebt.confirm, F.data == "n:send")
+@callback_errors
+async def new_debt_send(callback: CallbackQuery, state: FSMContext, session_factory: SessionFactory, bot: Bot) -> None:
+    data = await state.get_data()
+    await state.clear()  # a second tap now finds no draft
     async with session_factory() as session, session.begin():
-        user = await session.scalar(select(User).where(User.telegram_id == callback.from_user.id))
-        if user is None:
-            await callback.answer("You are not registered.", show_alert=True)
-            return
-        user.reminders_enabled = enabled
-    await callback.message.answer(f"Automatic reminders {'enabled' if enabled else 'disabled'}.")
-    await callback.answer()
+        actor = await load_member(session, callback.from_user.id)
+        debt = await create_debt(
+            session, actor, data["other_user_id"], data["amount"], data["currency"], data["description"], data["lend"]
+        )
+        other_id = other_party_id(debt, actor.id)
+        actor_name = await name_for(session, other_id, actor.id)
+        direction = "sizga qarz berganini" if debt.creditor_id == actor.id else "sizdan qarz olganini"
+        delivered = await notify(
+            session,
+            other_id,
+            f"📩 {actor_name} {direction} yozdi:\n"
+            f"💰 {format_money(debt.amount, debt.currency)}"
+            + (f"\n📝 {debt.description}" if debt.description else "")
+            + "\n\nTo'g'rimi?",
+            f"debt:{debt.id}:request",
+            debt.id,
+            "debt",
+        )
+        debt_id = debt.id
+        text, markup = await debt_card(session, actor, debt)
+    await show(callback, text, markup)
+    if delivered:
+        await callback.message.answer(f"✅ So'rov #{debt_id} {data['other_name']}ga yuborildi.")
+        return
+    me = await bot.me()
+    link = f"https://t.me/{me.username}?start={START_PARAMETER}"
+    await callback.message.answer(
+        f"{data['other_name']} hali botdan foydalanmaydi, shuning uchun bot unga o'zi yoza olmaydi.\n"
+        "Unga havolani yuboring: botni ochib «Start» bosishi bilan so'rovingizni ko'radi.\n\n"
+        f"{link}",
+        reply_markup=kb.share_link(link, "Qarz daftarimizdagi yozuvni tasdiqlab qo'ying, iltimos:"),
+    )
 
 
-@router.callback_query(F.data == "menu:account")
-async def account(callback: CallbackQuery) -> None:
-    await callback.message.answer(f"Telegram account ID: {callback.from_user.id}\nUse /menu to return.")
+# --------------------------------------------------------------------------- lists
+
+
+@router.callback_query(F.data.in_({"m:open", "m:closed"}))
+async def debts_list(callback: CallbackQuery, state: FSMContext, session_factory: SessionFactory) -> None:
+    await state.clear()
+    closed = callback.data == "m:closed"
+    async with session_factory() as session:
+        actor = await load_member(session, callback.from_user.id)
+        debts = await list_debts(session, actor, closed=closed)
+        rows = [[kb.button(await debt_line(session, actor, d), f"d:open:{d.id}")] for d in debts]
+    title = "📜 Yopilgan qarzlar" if closed else "📒 Ochiq qarzlar"
+    if not debts:
+        title += "\n\nHozircha yo'q."
+    else:
+        title += "\n📤 — siz berdingiz, 📥 — siz oldingiz. Batafsil uchun bosing:"
+    rows.append([kb.button("🏠 Menyu", "m:home")])
+    await show(callback, title, kb.inline(*rows))
+
+
+@router.callback_query(F.data == "m:balance")
+async def balance(callback: CallbackQuery, session_factory: SessionFactory) -> None:
+    async with session_factory() as session:
+        actor = await load_member(session, callback.from_user.id)
+        text = balance_text(await balance_summary(session, actor))
+    await show(callback, text, kb.BACK_TO_MENU)
+
+
+@router.callback_query(F.data == "m:settings")
+async def settings(callback: CallbackQuery, session_factory: SessionFactory) -> None:
+    async with session_factory() as session:
+        actor = await load_member(session, callback.from_user.id)
+    state_text = "yoqilgan 🔔" if actor.reminders_enabled else "o'chirilgan 🔕"
+    await show(
+        callback,
+        f"⚙️ Sozlamalar\n\nAvtomatik eslatmalar (siz qarzdor bo'lgan qarzlar bo'yicha): {state_text}",
+        kb.settings(actor.reminders_enabled),
+    )
+
+
+@router.callback_query(F.data.in_({"s:rem:on", "s:rem:off"}))
+async def settings_reminders(callback: CallbackQuery, session_factory: SessionFactory) -> None:
+    enabled = callback.data == "s:rem:on"
+    async with session_factory() as session, session.begin():
+        actor = await load_member(session, callback.from_user.id)
+        actor.reminders_enabled = enabled
+    status = "yoqildi 🔔" if enabled else "o'chirildi 🔕"
+    await show(callback, f"Avtomatik eslatmalar {status}.", kb.settings(enabled))
+
+
+# --------------------------------------------------------------------------- debt card
+
+
+@router.callback_query(F.data.startswith("d:open:"))
+@callback_errors
+async def debt_open(callback: CallbackQuery, state: FSMContext, session_factory: SessionFactory) -> None:
+    if await state.get_state() in (Input.reason.state, Input.amount.state):
+        await state.clear()
+    async with session_factory() as session:
+        actor = await load_member(session, callback.from_user.id)
+        text, markup = await card_for(session, actor, callback_entity_id(callback))
+    await show(callback, text, markup)
+
+
+@router.callback_query(F.data.startswith("d:ok:"))
+@callback_errors
+async def debt_confirm(callback: CallbackQuery, session_factory: SessionFactory) -> None:
+    async with session_factory() as session, session.begin():
+        actor = await load_member(session, callback.from_user.id)
+        debt = await decide_debt(session, actor, callback_entity_id(callback), "confirm")
+        name = await name_for(session, debt.created_by_id, actor.id)
+        await notify(
+            session, debt.created_by_id,
+            f"✅ {name} qarzni tasdiqladi: {format_money(debt.amount, debt.currency)}. Endi u kuchda.",
+            f"debt:{debt.id}:confirmed", debt.id, "open",
+        )
+        text, markup = await debt_card(session, actor, debt)
+    await show(callback, text, markup)
+
+
+async def ask_input(callback: CallbackQuery, state: FSMContext, field: State, kind: str, record_id: int,
+                    debt_id: int, prompt: str) -> None:
+    await state.set_state(field)
+    await state.update_data(kind=kind, id=record_id, debt_id=debt_id)
     await callback.answer()
+    await callback.message.answer(prompt, reply_markup=kb.inline([kb.button("↩️ Ortga", f"d:open:{debt_id}")]))
+
+
+@router.callback_query(F.data.startswith("d:no:"))
+@callback_errors
+async def debt_reject_ask(callback: CallbackQuery, state: FSMContext, session_factory: SessionFactory) -> None:
+    debt_id = callback_entity_id(callback)
+    async with session_factory() as session:
+        actor = await load_member(session, callback.from_user.id)
+        debt = await debt_for_party(session, actor, debt_id)
+        if debt.status != "PENDING" or debt.created_by_id == actor.id:
+            raise DomainError("Bu so'rovni endi rad etib bo'lmaydi.")
+    await ask_input(callback, state, Input.reason, "reject_debt", debt_id, debt_id,
+                    "Nega rad etyapsiz? Sababini yozing (majburiy):")
+
+
+@router.callback_query(F.data.startswith("d:counter:"))
+@callback_errors
+async def debt_counter_ask(callback: CallbackQuery, state: FSMContext, session_factory: SessionFactory) -> None:
+    debt_id = callback_entity_id(callback)
+    async with session_factory() as session:
+        actor = await load_member(session, callback.from_user.id)
+        debt = await debt_for_party(session, actor, debt_id)
+        if debt.status != "PENDING" or debt.created_by_id == actor.id:
+            raise DomainError("Bu so'rovga endi boshqa summa taklif qilib bo'lmaydi.")
+    await ask_input(callback, state, Input.amount, "counter", debt_id, debt_id,
+                    "Sizningcha, to'g'ri summa qancha? Raqam bilan yozing:")
+
+
+@router.callback_query(F.data.startswith("d:cancel:"))
+@callback_errors
+async def debt_cancel_ask(callback: CallbackQuery) -> None:
+    debt_id = callback_entity_id(callback)
+    await callback.answer()
+    await callback.message.answer(
+        f"So'rov #{debt_id} bekor qilinsinmi? U tarixda «bekor qilingan» bo'lib qoladi.",
+        reply_markup=kb.confirm("🚫 Ha, bekor qilish", f"d:cancelyes:{debt_id}", debt_id),
+    )
+
+
+@router.callback_query(F.data.startswith("d:cancelyes:"))
+@callback_errors
+async def debt_cancel(callback: CallbackQuery, session_factory: SessionFactory) -> None:
+    async with session_factory() as session, session.begin():
+        actor = await load_member(session, callback.from_user.id)
+        debt = await cancel_debt(session, actor, callback_entity_id(callback))
+        other_id = other_party_id(debt, actor.id)
+        name = await name_for(session, other_id, actor.id)
+        await notify(
+            session, other_id,
+            f"🚫 {name} {format_money(debt.amount, debt.currency)}lik qarz so'rovini bekor qildi.",
+            f"debt:{debt.id}:cancelled", debt.id, "open",
+        )
+        text, markup = await debt_card(session, actor, debt)
+    await show(callback, text, markup)
+
+
+@router.callback_query(F.data.startswith("p:ok:"))
+@callback_errors
+async def counter_accept(callback: CallbackQuery, session_factory: SessionFactory) -> None:
+    async with session_factory() as session, session.begin():
+        actor = await load_member(session, callback.from_user.id)
+        debt = await decide_proposal(session, actor, callback_entity_id(callback), True)
+        other_id = other_party_id(debt, actor.id)
+        name = await name_for(session, other_id, actor.id)
+        await notify(
+            session, other_id,
+            f"✅ {name} siz taklif qilgan {format_money(debt.amount, debt.currency)} summani qabul qildi. Qarz kuchda.",
+            f"debt:{debt.id}:counter:accepted", debt.id, "open",
+        )
+        text, markup = await debt_card(session, actor, debt)
+    await show(callback, text, markup)
+
+
+@router.callback_query(F.data.startswith("p:no:"))
+@callback_errors
+async def counter_reject_ask(callback: CallbackQuery, state: FSMContext, session_factory: SessionFactory) -> None:
+    debt_id = callback_entity_id(callback)
+    async with session_factory() as session:
+        actor = await load_member(session, callback.from_user.id)
+        debt = await debt_for_party(session, actor, debt_id)
+        if debt.status != "DISPUTED" or debt.created_by_id != actor.id:
+            raise DomainError("Bu taklifni endi rad etib bo'lmaydi.")
+    await ask_input(callback, state, Input.reason, "reject_counter", debt_id, debt_id,
+                    "Taklifni nega rad etyapsiz? Sababini yozing (majburiy):")
+
+
+@router.callback_query(F.data.startswith("c:new:"))
+@callback_errors
+async def correction_ask(callback: CallbackQuery, state: FSMContext, session_factory: SessionFactory) -> None:
+    debt_id = callback_entity_id(callback)
+    async with session_factory() as session:
+        actor = await load_member(session, callback.from_user.id)
+        debt = await debt_for_party(session, actor, debt_id)
+        if debt.status != "ACTIVE":
+            raise DomainError("Faqat faol qarz summasini tuzatish mumkin.")
+    await ask_input(callback, state, Input.amount, "correction", debt_id, debt_id,
+                    "To'g'ri summa qancha bo'lishi kerak? Ikkinchi tomon rozi bo'lsagina o'zgaradi:")
+
+
+@router.callback_query(F.data.startswith("c:ok:"))
+@callback_errors
+async def correction_accept(callback: CallbackQuery, session_factory: SessionFactory) -> None:
+    async with session_factory() as session, session.begin():
+        actor = await load_member(session, callback.from_user.id)
+        proposal, debt = await decide_correction(session, actor, callback_entity_id(callback), True)
+        name = await name_for(session, proposal.proposed_by_id, actor.id)
+        await notify(
+            session, proposal.proposed_by_id,
+            f"✅ {name} summani {format_money(debt.amount, debt.currency)} ga tuzatishga rozi bo'ldi.",
+            f"correction:{proposal.id}:accepted", debt.id, "open",
+        )
+        text, markup = await debt_card(session, actor, debt)
+    await show(callback, text, markup)
+
+
+@router.callback_query(F.data.startswith("c:no:"))
+@callback_errors
+async def correction_reject_ask(callback: CallbackQuery, state: FSMContext, session_factory: SessionFactory) -> None:
+    proposal_id = callback_entity_id(callback)
+    async with session_factory() as session:
+        actor = await load_member(session, callback.from_user.id)
+        proposal = await session.get(DebtProposal, proposal_id)
+        if proposal is None or proposal.status != "PENDING" or proposal.proposed_by_id == actor.id:
+            raise DomainError("Bu tuzatishni endi rad etib bo'lmaydi.")
+        await debt_for_party(session, actor, proposal.debt_id)
+    await ask_input(callback, state, Input.reason, "reject_correction", proposal_id, proposal.debt_id,
+                    "Tuzatishni nega rad etyapsiz? Sababini yozing (majburiy):")
+
+
+@router.callback_query(F.data.startswith("pay:new:"))
+@callback_errors
+async def payment_ask(callback: CallbackQuery, state: FSMContext, session_factory: SessionFactory) -> None:
+    debt_id = callback_entity_id(callback)
+    async with session_factory() as session:
+        actor = await load_member(session, callback.from_user.id)
+        debt = await debt_for_party(session, actor, debt_id)
+        if debt.status != "ACTIVE":
+            raise DomainError("To'lovni faqat faol qarzga yozish mumkin.")
+    await ask_input(callback, state, Input.amount, "payment", debt_id, debt_id,
+                    "Qancha qaytarildi? Ikkinchi tomon tasdiqlagach qoldiqdan ayriladi:")
+
+
+@router.callback_query(F.data.startswith("pay:ok:") | F.data.startswith("pay:no:"))
+@callback_errors
+async def payment_decide(callback: CallbackQuery, session_factory: SessionFactory) -> None:
+    confirm = callback.data.startswith("pay:ok:")
+    async with session_factory() as session, session.begin():
+        actor = await load_member(session, callback.from_user.id)
+        payment = await decide_payment(session, actor, callback_entity_id(callback), confirm)
+        debt = await session.get(Debt, payment.debt_id)
+        name = await name_for(session, payment.recorded_by_id, actor.id)
+        verdict = "tasdiqladi ✅" if confirm else "tasdiqlamadi ❌"
+        extra = "\n🎉 Qarz to'liq yopildi." if debt.status == "COMPLETED" else ""
+        await notify(
+            session, payment.recorded_by_id,
+            f"{name} {format_money(payment.amount, payment.currency)} to'lovni {verdict}{extra}",
+            f"payment:{payment.id}:{payment.status.lower()}", debt.id, "open",
+        )
+        text, markup = await debt_card(session, actor, debt)
+    await show(callback, text, markup)
+
+
+@router.callback_query(F.data.startswith("f:ask:"))
+@callback_errors
+async def forgive_ask(callback: CallbackQuery) -> None:
+    debt_id = callback_entity_id(callback)
+    await callback.answer()
+    await callback.message.answer(
+        f"Qarz #{debt_id} ning qolgan qismini kechib yuborasizmi? Buni ortga qaytarib bo'lmaydi.",
+        reply_markup=kb.confirm("🤲 Ha, kechaman", f"f:yes:{debt_id}", debt_id),
+    )
+
+
+@router.callback_query(F.data.startswith("f:yes:"))
+@callback_errors
+async def forgive(callback: CallbackQuery, session_factory: SessionFactory) -> None:
+    async with session_factory() as session, session.begin():
+        actor = await load_member(session, callback.from_user.id)
+        debt, forgiven = await forgive_debt(session, actor, callback_entity_id(callback))
+        name = await name_for(session, debt.debtor_id, actor.id)
+        await notify(
+            session, debt.debtor_id,
+            f"🤲 {name} qolgan {format_money(forgiven, debt.currency)} qarzingizni kechib yubordi.",
+            f"debt:{debt.id}:forgiven", debt.id, "open",
+        )
+        text, markup = await debt_card(session, actor, debt)
+    await show(callback, text, markup)
+
+
+@router.callback_query(F.data.startswith("r:send:"))
+@callback_errors
+async def remind(callback: CallbackQuery, session_factory: SessionFactory) -> None:
+    async with session_factory() as session, session.begin():
+        actor = await load_member(session, callback.from_user.id)
+        await request_repayment(session, actor, callback_entity_id(callback), datetime.now(timezone.utc).date())
+    await callback.answer("🔔 Eslatma yuborildi.", show_alert=True)
+
+
+# --------------------------------------------------------------------------- free-text answers
+
+
+@router.message(Input.reason, F.text)
+async def reason_given(message: Message, state: FSMContext, session_factory: SessionFactory) -> None:
+    data = await state.get_data()
+    try:
+        reason = clean_reason(message.text)
+    except DomainError as error:
+        await message.answer(str(error))  # stay in this step and let them write it again
+        return
+    await state.clear()
+    try:
+        async with session_factory() as session, session.begin():
+            actor = await load_member(session, message.from_user.id)
+            kind, record_id = data["kind"], data["id"]
+            if kind == "reject_debt":
+                debt = await decide_debt(session, actor, record_id, "reject", reason)
+                recipient, key = debt.created_by_id, f"debt:{debt.id}:rejected"
+                what = f"{format_money(debt.amount, debt.currency)}lik qarz so'rovingizni rad etdi"
+            elif kind == "reject_counter":
+                debt = await decide_proposal(session, actor, record_id, False, reason)
+                recipient, key = other_party_id(debt, actor.id), f"debt:{debt.id}:counter:rejected"
+                what = "siz taklif qilgan summani rad etdi. Qarz yozilmadi"
+            elif kind == "reject_correction":
+                proposal, debt = await decide_correction(session, actor, record_id, False, reason)
+                recipient, key = proposal.proposed_by_id, f"correction:{proposal.id}:rejected"
+                what = "summani tuzatish so'rovingizni rad etdi"
+            else:
+                raise DomainError("Noma'lum amal.")
+            name = await name_for(session, recipient, actor.id)
+            await notify(session, recipient, f"❌ {name} {what}.\n💬 Sabab: {reason}", key, debt.id, "open")
+            text, markup = await debt_card(session, actor, debt)
+    except DomainError as error:
+        await message.answer(str(error))
+        return
+    await message.answer(text, reply_markup=markup)
+
+
+@router.message(Input.amount, F.text)
+async def amount_given(message: Message, state: FSMContext, session_factory: SessionFactory) -> None:
+    data = await state.get_data()
+    try:
+        amount = parse_amount(message.text)
+    except DomainError as error:
+        await message.answer(str(error))
+        return
+    await state.clear()
+    try:
+        async with session_factory() as session, session.begin():
+            actor = await load_member(session, message.from_user.id)
+            kind, debt_id = data["kind"], data["id"]
+            if kind == "counter":
+                debt = await propose_amount(session, actor, debt_id, amount)
+                recipient = debt.created_by_id
+                name = await name_for(session, recipient, actor.id)
+                await notify(
+                    session, recipient,
+                    f"✏️ {name} so'rovingizga rozi emas: {format_money(debt.amount, debt.currency)} o'rniga "
+                    f"{format_money(debt.proposed_amount, debt.currency)} taklif qilmoqda.",
+                    f"debt:{debt.id}:counter", debt.id, "proposal",
+                )
+                done = "✏️ Taklifingiz yuborildi."
+            elif kind == "correction":
+                proposal = await propose_correction(session, actor, debt_id, amount)
+                debt = await session.get(Debt, debt_id)
+                recipient = other_party_id(debt, actor.id)
+                name = await name_for(session, recipient, actor.id)
+                await notify(
+                    session, recipient,
+                    f"✏️ {name} qarz summasini {format_money(proposal.previous_amount, debt.currency)} dan "
+                    f"{format_money(proposal.proposed_amount, debt.currency)} ga tuzatishni so'ramoqda.",
+                    f"correction:{proposal.id}:new", debt.id, "correction", proposal.id,
+                )
+                done = "✏️ Tuzatish so'rovi yuborildi. Ikkinchi tomon rozi bo'lgach summa o'zgaradi."
+            elif kind == "payment":
+                payment = await create_payment(session, actor, debt_id, amount)
+                debt = await session.get(Debt, debt_id)
+                recipient = other_party_id(debt, actor.id)
+                name = await name_for(session, recipient, actor.id)
+                paid = "qaytarganini" if actor.id == payment.payer_id else "qaytarib olganini"
+                await notify(
+                    session, recipient,
+                    f"💵 {name} {format_money(payment.amount, payment.currency)} {paid} yozdi. To'g'rimi?",
+                    f"payment:{payment.id}:new", debt.id, "payment", payment.id,
+                )
+                done = "💵 To'lov yozildi. Ikkinchi tomon tasdiqlagach qoldiq kamayadi."
+            else:
+                raise DomainError("Noma'lum amal.")
+            text, markup = await debt_card(session, actor, debt)
+    except DomainError as error:
+        await message.answer(str(error))
+        return
+    await message.answer(done)
+    await message.answer(text, reply_markup=markup)
+
+
+# --------------------------------------------------------------------------- shortcuts & fallbacks
 
 
 @router.message(Command("pay"))
-async def pay_command(message: Message, session_factory) -> None:
-    parts = (message.text or "").split()
+async def pay_command(message: Message, session_factory: SessionFactory) -> None:
+    """/pay <debt_id> <amount> — record a repayment without opening the card."""
+    parts = (message.text or "").split(maxsplit=2)
     if len(parts) != 3 or not parts[1].isdecimal():
-        await message.answer("Usage: /pay <debt_id> <amount>")
+        await message.answer("Foydalanish: /pay <qarz raqami> <summa>, masalan: /pay 12 50000")
         return
     try:
         async with session_factory() as session, session.begin():
-            actor = await session.scalar(select(User).where(User.telegram_id == message.from_user.id))
-            if actor is None:
-                raise DomainError("You are not registered.")
-            payment = await create_payment(session, actor, int(parts[1]), Decimal(parts[2]))
-            receiver = await session.get(User, payment.receiver_id)
-            await enqueue_notification(
-                session,
-                payment.receiver_id if actor.id == payment.payer_id else payment.payer_id,
-                f"Payment proposal #{payment.id}: {payment.amount} {payment.currency} for debt #{payment.debt_id}. "
-                "Confirm or reject it in the bot.",
-                f"payment:{payment.id}:proposal",
-                payment.debt_id,
-                "payment",
-                "payment",
+            actor = await load_member(session, message.from_user.id)
+            payment = await create_payment(session, actor, int(parts[1]), parts[2])
+            debt = await session.get(Debt, payment.debt_id)
+            recipient = other_party_id(debt, actor.id)
+            name = await name_for(session, recipient, actor.id)
+            await notify(
+                session, recipient,
+                f"💵 {name} #{debt.id} qarz bo'yicha {format_money(payment.amount, payment.currency)} to'lov yozdi. "
+                "To'g'rimi?",
+                f"payment:{payment.id}:new", debt.id, "payment", payment.id,
             )
-    except (DomainError, ArithmeticError) as error:
+            recipient_name = await display_name(session, actor, recipient)
+    except DomainError as error:
         await message.answer(str(error))
         return
-    await message.answer(f"Payment proposal #{payment.id} was sent to {receiver.first_name}.")
+    await message.answer(f"💵 To'lov #{payment.id} tasdiqlash uchun {recipient_name}ga yuborildi.")
 
 
-@router.message(Command("debts"))
-async def debts_command(message: Message, session_factory) -> None:
-    if await require_private(message):
-        await message.answer("Use the menu to view your debts.", reply_markup=MAIN_MENU)
+@router.message(F.users_shared)
+async def stray_shared_user(message: Message) -> None:
+    await message.answer("Qarz qo'shish uchun menyudan «➕ Qarz qo'shish» ni bosing.", reply_markup=ReplyKeyboardRemove())
 
 
-@router.message(Command("notifications"))
-async def notifications_command(message: Message, session_factory) -> None:
-    parts = (message.text or "").split()
-    if len(parts) != 2 or parts[1].lower() not in {"on", "off"}:
-        await message.answer("Usage: /notifications on|off")
-        return
-    async with session_factory() as session, session.begin():
-        user = await session.scalar(select(User).where(User.telegram_id == message.from_user.id))
-        if user is None:
-            await message.answer("You are not registered.")
-            return
-        user.reminders_enabled = parts[1].lower() == "on"
-    await message.answer(f"Automatic reminders {'enabled' if user.reminders_enabled else 'disabled'}.")
+@router.callback_query()
+async def stale_button(callback: CallbackQuery) -> None:
+    await callback.answer("Bu tugma eskirgan. /menu ni bosing.", show_alert=True)
 
 
 @router.message()
-async def help_message(message: Message) -> None:
-    if await require_private(message):
-        await message.answer("Use /menu to open the bot menu.")
+async def fallback(message: Message) -> None:
+    await message.answer("Menyu uchun /menu ni bosing.", reply_markup=kb.MAIN_MENU)
