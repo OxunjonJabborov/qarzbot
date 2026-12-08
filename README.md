@@ -31,6 +31,11 @@ alembic upgrade head
 python -m qarzbot.main
 ```
 
+## Android telefonda ishlatish (tekin)
+
+Termux orqali eski Android telefonda doim ishlaydigan qilib o'rnatish, avtomatik ishga tushirish
+va kunlik zaxira nusxa: [docs/TELEFON.md](docs/TELEFON.md). Skriptlar `deploy/android/` papkasida.
+
 ## Testlar
 
 ```bash
